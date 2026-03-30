@@ -1,6 +1,7 @@
 """
 IMU Calibration Desktop Application
 A PyQt5-based application for real-time IMU data visualization and calibration commands.
+Extended with Device ID setting capability.
 """
 
 import sys
@@ -9,7 +10,7 @@ import serial.tools.list_ports
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QGroupBox, QLabel, QComboBox, QPushButton, QTextEdit, QGridLayout,
-    QFrame, QSizePolicy
+    QFrame, QSizePolicy, QSpinBox
 )
 from PyQt5.QtCore import QThread, pyqtSignal, QMutex, Qt
 from PyQt5.QtGui import QFont, QTextCursor
@@ -40,6 +41,13 @@ class SerialHandler(QThread):
         'Calibrate': 0x07,
         'End': 0x08
     }
+    
+    # Device ID command byte
+    CMD_SET_DEVICE_ID = 0x09
+    
+    # Device ID valid range
+    DEVICE_ID_MIN = 1
+    DEVICE_ID_MAX = 254
 
     def __init__(self):
         super().__init__()
@@ -112,6 +120,43 @@ class SerialHandler(QThread):
             if self.serial_port and self.serial_port.is_open:
                 command_byte = bytes([self.COMMANDS[command_name]])
                 self.serial_port.write(command_byte)
+                return True
+            else:
+                self.error_occurred.emit("Serial port not connected")
+                return False
+        except serial.SerialException as e:
+            self.error_occurred.emit(f"Send error: {str(e)}")
+            self.connection_status_changed.emit(False, "Disconnected")
+            return False
+        finally:
+            self.mutex.unlock()
+
+    def send_device_id(self, device_id: int) -> bool:
+        """
+        Send device ID command over serial.
+        
+        Sends command byte 0x09 followed by the device ID byte.
+        
+        Args:
+            device_id: Device ID value (1-254)
+            
+        Returns:
+            True if command sent successfully, False otherwise
+        """
+        # Validate device ID range
+        if not (self.DEVICE_ID_MIN <= device_id <= self.DEVICE_ID_MAX):
+            self.error_occurred.emit(
+                f"Invalid Device ID: {device_id}. Must be between "
+                f"{self.DEVICE_ID_MIN} and {self.DEVICE_ID_MAX}"
+            )
+            return False
+        
+        self.mutex.lock()
+        try:
+            if self.serial_port and self.serial_port.is_open:
+                # Send command byte followed by device ID byte
+                data = bytes([self.CMD_SET_DEVICE_ID, device_id])
+                self.serial_port.write(data)
                 return True
             else:
                 self.error_occurred.emit("Serial port not connected")
@@ -209,6 +254,10 @@ class DataDisplay(QFrame):
         """Initialize the UI components."""
         self.setFrameStyle(QFrame.Box | QFrame.Raised)
         self.setLineWidth(2)
+        self.setMinimumWidth(180)  # Ensure minimum width
+        self.setMinimumHeight(90)  # Ensure minimum height
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        
         self.setStyleSheet("""
             QFrame {
                 background-color: #2b2b2b;
@@ -218,20 +267,23 @@ class DataDisplay(QFrame):
         """)
         
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(15, 10, 15, 10)
+        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setSpacing(5)
         
         # Label
         self.label = QLabel(label_text)
-        self.label.setFont(QFont("Arial", 12, QFont.Bold))
+        self.label.setFont(QFont("Arial", 11, QFont.Bold))
         self.label.setStyleSheet("color: #aaa; border: none;")
         self.label.setAlignment(Qt.AlignCenter)
         layout.addWidget(self.label)
         
-        # Value display
+        # Value display - smaller font that fits better
         self.value_label = QLabel("---")
-        self.value_label.setFont(QFont("Consolas", 24, QFont.Bold))
+        self.value_label.setFont(QFont("Consolas", 18, QFont.Bold))
         self.value_label.setStyleSheet("color: #00ff88; border: none;")
         self.value_label.setAlignment(Qt.AlignCenter)
+        self.value_label.setMinimumWidth(150)
+        self.value_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         layout.addWidget(self.value_label)
     
     def set_value(self, value: float, decimals: int = 2):
@@ -240,7 +292,6 @@ class DataDisplay(QFrame):
         if self.unit:
             formatted += f" {self.unit}"
         self.value_label.setText(formatted)
-
 
 class MainWindow(QMainWindow):
     """Main application window."""
@@ -256,7 +307,7 @@ class MainWindow(QMainWindow):
     def setup_ui(self):
         """Initialize the main UI."""
         self.setWindowTitle("IMU Calibration Tool")
-        self.setMinimumSize(800, 700)
+        self.setMinimumSize(800, 750)
         self.setStyleSheet("""
             QMainWindow {
                 background-color: #1e1e1e;
@@ -321,6 +372,19 @@ class MainWindow(QMainWindow):
                 font-family: Consolas;
                 font-size: 11px;
             }
+            QSpinBox {
+                background-color: #333;
+                color: #ddd;
+                border: 1px solid #555;
+                border-radius: 4px;
+                padding: 5px;
+                min-width: 80px;
+                font-size: 14px;
+            }
+            QSpinBox:disabled {
+                background-color: #2a2a2a;
+                color: #666;
+            }
         """)
         
         # Central widget
@@ -338,6 +402,9 @@ class MainWindow(QMainWindow):
         
         # Control buttons section
         main_layout.addWidget(self.create_control_section())
+        
+        # Device ID section (NEW)
+        main_layout.addWidget(self.create_device_id_section())
         
         # Serial monitor section
         main_layout.addWidget(self.create_monitor_section())
@@ -456,6 +523,58 @@ class MainWindow(QMainWindow):
         
         return group
     
+    def create_device_id_section(self) -> QGroupBox:
+        """Create the device ID setting section."""
+        group = QGroupBox("Device ID Configuration")
+        layout = QHBoxLayout(group)
+        layout.setSpacing(15)
+        
+        # Device ID label
+        id_label = QLabel("Device ID:")
+        id_label.setFont(QFont("Arial", 11))
+        layout.addWidget(id_label)
+        
+        # Device ID spin box (1-254 range)
+        self.device_id_spinbox = QSpinBox()
+        self.device_id_spinbox.setMinimum(SerialHandler.DEVICE_ID_MIN)
+        self.device_id_spinbox.setMaximum(SerialHandler.DEVICE_ID_MAX)
+        self.device_id_spinbox.setValue(1)
+        self.device_id_spinbox.setEnabled(False)  # Disabled until connected
+        self.device_id_spinbox.setToolTip(
+            f"Enter Device ID ({SerialHandler.DEVICE_ID_MIN}-{SerialHandler.DEVICE_ID_MAX})"
+        )
+        layout.addWidget(self.device_id_spinbox)
+        
+        # Range hint label
+        range_label = QLabel(f"(Valid range: {SerialHandler.DEVICE_ID_MIN}-{SerialHandler.DEVICE_ID_MAX})")
+        range_label.setStyleSheet("color: #888; font-size: 10px;")
+        layout.addWidget(range_label)
+        
+        # Set Device ID button
+        self.set_device_id_btn = QPushButton("Set Device ID")
+        self.set_device_id_btn.setMinimumHeight(36)
+        self.set_device_id_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #6f42c1;
+                color: white;
+                border: none;
+                border-radius: 4px;
+                padding: 8px 20px;
+                font-weight: bold;
+            }
+            QPushButton:hover { background-color: #7e55c7; }
+            QPushButton:pressed { background-color: #5a32a3; }
+            QPushButton:disabled { background-color: #555; color: #888; }
+        """)
+        self.set_device_id_btn.setEnabled(False)  # Disabled until connected
+        self.set_device_id_btn.clicked.connect(self.send_device_id)
+        layout.addWidget(self.set_device_id_btn)
+        
+        # Add stretch to push elements to the left
+        layout.addStretch()
+        
+        return group
+    
     def create_monitor_section(self) -> QGroupBox:
         """Create the serial monitor section."""
         group = QGroupBox("Serial Monitor (Unparsed Messages)")
@@ -521,6 +640,10 @@ class MainWindow(QMainWindow):
         # Enable/disable command buttons
         for btn in self.command_buttons.values():
             btn.setEnabled(connected)
+        
+        # Enable/disable device ID controls
+        self.device_id_spinbox.setEnabled(connected)
+        self.set_device_id_btn.setEnabled(connected)
     
     def update_data_display(self, roll: float, pitch: float, x: float, y: float, z: float):
         """Update the data display widgets with new values."""
@@ -549,6 +672,15 @@ class MainWindow(QMainWindow):
         """Send a calibration command."""
         if self.serial_handler.send_command(command_name):
             self.append_monitor_message(f">> Sent command: {command_name}")
+    
+    def send_device_id(self):
+        """Send the device ID command with the entered value."""
+        device_id = self.device_id_spinbox.value()
+        
+        if self.serial_handler.send_device_id(device_id):
+            self.append_monitor_message(
+                f">> Sent Set Device ID command: 0x09 + ID={device_id} (0x{device_id:02X})"
+            )
     
     def show_error(self, message: str):
         """Display an error message in the monitor."""
